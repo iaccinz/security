@@ -11,6 +11,9 @@ import re
 import shutil
 import subprocess
 import threading
+import time
+import ctypes
+import uuid
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
@@ -124,40 +127,97 @@ class MitmDashboard:
         self.log.see("end")
         self.log.configure(state="disabled")
 
+    @staticmethod
+    def _request_fresh_wifi_scan():
+        """Ask Windows WLAN AutoConfig to scan before reading cached results."""
+        # Get the Wi-Fi interface GUID reported by Windows.
+        info = subprocess.run(
+            ["netsh", "wlan", "show", "interfaces"], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=10
+        )
+        match = re.search(r"GUID\s*:\s*([0-9a-fA-F-]{36})", info.stdout)
+        if not match:
+            return "Could not identify the Wi-Fi adapter; showing the latest Windows scan results."
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data", ctypes.c_ubyte * 16)]
+
+        guid = GUID()
+        raw_guid = uuid.UUID(match.group(1)).bytes_le
+        ctypes.memmove(ctypes.byref(guid), raw_guid, 16)
+        wlan = ctypes.WinDLL("wlanapi.dll")
+        wlan.WlanOpenHandle.argtypes = [ctypes.c_uint, ctypes.c_void_p,
+                                        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_void_p)]
+        wlan.WlanOpenHandle.restype = ctypes.c_uint
+        wlan.WlanScan.argtypes = [ctypes.c_void_p, ctypes.POINTER(GUID),
+                                  ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        wlan.WlanScan.restype = ctypes.c_uint
+        wlan.WlanCloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        wlan.WlanCloseHandle.restype = ctypes.c_uint
+        client = ctypes.c_void_p()
+        negotiated = ctypes.c_uint()
+        result = wlan.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(client))
+        if result != 0:
+            return f"Windows scan request unavailable (code {result}); showing cached results."
+        try:
+            scan_result = wlan.WlanScan(client, ctypes.byref(guid), None, None, None)
+            if scan_result != 0:
+                return f"Windows could not start a fresh scan (code {scan_result}); showing cached results."
+            time.sleep(4)  # WLAN scan completes asynchronously.
+            return "Fresh Wi-Fi scan requested."
+        finally:
+            wlan.WlanCloseHandle(client, None)
+
     def scan_networks(self):
-        self.wifi_status.config(text="Scanning…")
-        for item in self.network_tree.get_children(): self.network_tree.delete(item)
+        self.wifi_status.config(text="Scanning nearby networks…")
+        for item in self.network_tree.get_children():
+            self.network_tree.delete(item)
+
         def worker():
             try:
-                result = subprocess.run(["netsh", "wlan", "show", "networks", "mode=bssid"],
-                                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
-                text = result.stdout
+                scan_note = self._request_fresh_wifi_scan()
+                result = subprocess.run(
+                    ["netsh", "wlan", "show", "networks", "mode=bssid"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15
+                )
+                output = result.stdout or result.stderr
                 rows = []
                 ssid = security = signal = radio = ""
-                for line in text.splitlines():
-                    s = line.strip()
-                    m = re.match(r"SSID\s+\d+\s*:\s*(.*)", s)
-                    if m:
-                        if ssid: rows.append((ssid, security, signal, radio))
-                        ssid, security, signal, radio = m.group(1).strip() or "<hidden>", "", "", ""
-                    elif s.lower().startswith("authentication"):
-                        security = s.split(":", 1)[-1].strip()
-                    elif s.lower().startswith("signal"):
-                        signal = s.split(":", 1)[-1].strip()
-                    elif s.lower().startswith("radio type"):
-                        radio = s.split(":", 1)[-1].strip()
-                if ssid: rows.append((ssid, security, signal, radio))
-                self.root.after(0, lambda: self._show_networks(rows, result.returncode))
-            except Exception as e:
-                err = str(e)
-                self.root.after(0, lambda err=err: self.wifi_status.config(text=f"Scan error: {err}"))
+                for line in output.splitlines():
+                    value = line.strip()
+                    match = re.match(r"SSID\s+\d+\s*:\s*(.*)", value)
+                    if match:
+                        if ssid:
+                            rows.append((ssid, security, signal, radio))
+                        ssid = match.group(1).strip() or "<hidden>"
+                        security = signal = radio = ""
+                    elif value.lower().startswith("authentication"):
+                        security = value.split(":", 1)[-1].strip()
+                    elif value.lower().startswith("signal"):
+                        signal = value.split(":", 1)[-1].strip()
+                    elif value.lower().startswith("radio type"):
+                        radio = value.split(":", 1)[-1].strip()
+                if ssid:
+                    rows.append((ssid, security, signal, radio))
+                self.root.after(0, lambda: self._show_networks(rows, result.returncode, scan_note))
+            except Exception as error:
+                message = str(error)
+                self.root.after(0, lambda message=message: self.wifi_status.config(text=f"Scan error: {message}"))
+
         threading.Thread(target=worker, daemon=True).start()
 
-    def _show_networks(self, rows, code):
+    def _show_networks(self, rows, code, scan_note=""):
         self.network_rows = rows
-        for row in rows: self.network_tree.insert("", "end", values=row)
-        self.wifi_status.config(text=f"Found {len(rows)} network(s)" if code == 0 else "No results / Wi-Fi unavailable")
+        for row in rows:
+            self.network_tree.insert("", "end", values=row)
+        if code == 0:
+            self.wifi_status.config(text=f"Found {len(rows)} network(s)")
+        else:
+            self.wifi_status.config(text="Windows could not return Wi-Fi results")
+        self.write_log(scan_note)
         self.write_log(f"Wi-Fi scan completed: {len(rows)} network(s) found.")
+        if not rows:
+            self.write_log("If Windows Wi-Fi settings show networks but this list is empty, check WLAN AutoConfig and adapter permissions.")
 
     def choose_dataset(self):
         path = filedialog.askopenfilename(title="Select password dataset", filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")])
