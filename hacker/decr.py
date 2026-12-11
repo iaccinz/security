@@ -10,8 +10,8 @@ from Crypto.Cipher import AES
 
 PCAP_FILE = "voice_capture.pcapng"
 
-SENDER_IP = "192.168.1.10"       # Change this
-RECEIVER_IP = "192.168.1.11"     # Change this
+SENDER_IP = "192.168.1.19"       # Change this
+RECEIVER_IP = "192.168.1.76"     # Change this
 PORT = 5000
 
 # Your original 32-byte AES key
@@ -75,6 +75,7 @@ def get_tcp_stream(packets, source, destination):
 # AES-GCM DECRYPTION
 # =====================================
 
+
 def decrypt_frames(stream):
 
     audio_data = bytearray()
@@ -85,35 +86,38 @@ def decrypt_frames(stream):
 
     while position + 2 <= len(stream):
 
-        # Read 2-byte packet length
         frame_length = struct.unpack(
             "!H", stream[position:position + 2]
         )[0]
 
         position += 2
 
-        if frame_length < 28:
-            print("Invalid frame length.")
+        if frame_length < 29:
+            print("Invalid frame length:", frame_length)
             break
 
         if position + frame_length > len(stream):
             print("Incomplete final frame.")
             break
 
-        frame = stream[position:position + frame_length]
+        packet = stream[position:position + frame_length]
         position += frame_length
 
-        # Frame = nonce + ciphertext + authentication tag
-        nonce = frame[:12]
-        ciphertext = frame[12:-16]
-        tag = frame[-16:]
+        # Match the ORIGINAL voice_app.py format
+        header = packet[:12]
+        tag = packet[12:28]
+        ciphertext = packet[28:]
 
         try:
             cipher = AES.new(
                 KEY,
                 AES.MODE_GCM,
-                nonce=nonce
+                nonce=header,
+                mac_len=16
             )
+
+            # Header is authenticated as additional data
+            cipher.update(header)
 
             decrypted = cipher.decrypt_and_verify(
                 ciphertext,
@@ -133,6 +137,7 @@ def decrypt_frames(stream):
     print("Recovered bytes:", len(audio_data))
 
     return audio_data
+
 
 
 # =====================================
